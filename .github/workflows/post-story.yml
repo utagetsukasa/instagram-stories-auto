@@ -2,8 +2,19 @@ name: Post Instagram Story
 
 on:
   schedule:
-    - cron: '0 23 * * *'  # バックアップ: 毎日 08:00 JST（cron-job.orgが失敗した場合の保険）
+    # バックアップ（cron-job.org の 07:00 実行が失敗した場合の保険）。
+    # GitHub の schedule は毎時 0 分に混雑して数時間遅れることがあるため、
+    # 0 分を避けた時刻で複数回走らせる。投稿済みならスキップされる。
+    # 遅れて昼以降に走った回は post_story.py 側で投稿せずに終了する。
+    - cron: '17 23 * * *'  # 08:17 JST
+    - cron: '47 23 * * *'  # 08:47 JST
+    - cron: '23 0 * * *'   # 09:23 JST
   workflow_dispatch:  # 手動実行（テスト用）
+
+# 同時に走ると二重投稿になりうるため、1 本ずつ順番に実行する
+concurrency:
+  group: post-story
+  cancel-in-progress: false
 
 jobs:
   post-story:

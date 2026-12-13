@@ -2,7 +2,7 @@
 
 島田脳神経外科の Instagram ストーリーを毎朝自動投稿する仕組み。
 
-- 起動: 毎朝 **07:00 JST**（cron-job.org → GitHub Actions）／保険で GitHub の schedule も走る
+- 起動: 毎朝 **07:00 JST**（cron-job.org → GitHub Actions）／保険で GitHub の schedule も 08:17・08:47・09:23 JST に走る（投稿済みならスキップ。GitHub 側の遅れで 12:00 JST 以降に始まった回は投稿しない）
 - 二重投稿は自動で防止される（同じ日に2回走っても、投稿済みの分はスキップされる）
 
 ## 毎日なにが投稿されるか

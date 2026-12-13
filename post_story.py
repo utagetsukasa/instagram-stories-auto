@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta, timezone
 ANNOUNCEMENTS_FILE = "announcements.json"
 NO_POST_FILE = "no_post_dates.json"
 VIDEO_EXTENSIONS = (".mp4", ".mov")
+# 予備実行（GitHub schedule）がこの時刻（JST）以降に始まったら投稿しない
+SCHEDULE_CUTOFF_HOUR_JST = 12
 
 
 def load_no_post_dates():
@@ -283,6 +285,16 @@ if __name__ == "__main__":
     no_post_dates = load_no_post_dates()
     if today in no_post_dates:
         print(f"[SKIP] 本日 {today}（JST）は休業日のため投稿しません。")
+        sys.exit(0)
+
+    # GitHub の schedule は数時間遅れることがある。遅れて午後や夜に
+    # その日の画像を投稿すると翌日まで表示が残り紛らわしいため、
+    # schedule 起動で締切時刻を過ぎていたら投稿しない（手動実行は対象外）。
+    now_jst = datetime.now(JST)
+    if (os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+            and now_jst.hour >= SCHEDULE_CUTOFF_HOUR_JST):
+        print(f"[SKIP] 予備実行が {now_jst:%H:%M} JST まで遅れたため投稿しません"
+              f"（締切 {SCHEDULE_CUTOFF_HOUR_JST}:00）。")
         sys.exit(0)
 
     announcements = load_announcements_for(today)
