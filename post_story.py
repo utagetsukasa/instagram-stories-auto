@@ -120,6 +120,26 @@ PUBLISH_NOT_READY_SUBCODE = 2207027
 PUBLISH_MAX_ATTEMPTS = 6
 PUBLISH_RETRY_WAIT = 10
 
+# FINISHED 直後の media_publish が「Media Not Found」(subcode 2207006) で
+# 弾かれることがある（作成したコンテナが Instagram 側で失われる一時的な障害）。
+# この場合は同じ creation_id では回復しないため、コンテナを作り直して再試行する。
+# is_transient=true のエラーも同様に作り直しで再試行する。
+RECREATE_SUBCODES = {2207006}
+POST_MAX_ATTEMPTS = 3
+POST_RETRY_WAIT = 30
+
+
+class RecreateContainer(Exception):
+    """コンテナを作り直せば成功する可能性があるエラー。"""
+
+
+def error_info(response):
+    try:
+        err = response.json().get("error", {})
+    except ValueError:
+        err = {}
+    return err.get("error_subcode"), bool(err.get("is_transient"))
+
 
 def publish_container(creation_id, user_id, access_token):
     publish_url = f"https://graph.instagram.com/v21.0/{user_id}/media_publish"
@@ -131,90 +151,80 @@ def publish_container(creation_id, user_id, access_token):
         response = requests.post(publish_url, params=publish_params)
         if response.ok:
             return
-        try:
-            subcode = response.json().get("error", {}).get("error_subcode")
-        except ValueError:
-            subcode = None
+        subcode, _ = error_info(response)
         if subcode != PUBLISH_NOT_READY_SUBCODE or attempt == PUBLISH_MAX_ATTEMPTS:
             break
         print(f"[WARN] メディアの公開準備ができていないため再試行します "
               f"({attempt}/{PUBLISH_MAX_ATTEMPTS})", file=sys.stderr)
         time.sleep(PUBLISH_RETRY_WAIT)
+    subcode, transient = error_info(response)
+    if subcode in RECREATE_SUBCODES or transient:
+        print(f"[ERROR] HTTP {response.status_code}: {response.text}", file=sys.stderr)
+        raise RecreateContainer(f"publish failed (subcode={subcode})")
     raise_for_status_with_body(response)
+
+
+def create_and_publish(media_type, filename, user_id, access_token, repo):
+    """コンテナ作成 → 処理完了待ち → 公開 を1回行う。"""
+    label = "動画" if media_type == "VIDEO" else "画像"
+    url_key = "video_url" if media_type == "VIDEO" else "image_url"
+    media_url = f"https://raw.githubusercontent.com/{repo}/main/{filename}"
+    create_url = f"https://graph.instagram.com/v21.0/{user_id}/media"
+    create_params = {
+        url_key: media_url,
+        "media_type": "STORIES",
+        "access_token": access_token,
+    }
+    print(f"[DEBUG] {label}コンテナ作成中: {media_url}")
+    response = requests.post(create_url, params=create_params)
+    raise_for_status_with_body(response)
+    creation_id = response.json()["id"]
+    print(f"[DEBUG] コンテナ作成完了: creation_id={creation_id}")
+
+    # 処理完了を待機
+    for attempt in range(12):
+        status_url = f"https://graph.instagram.com/v21.0/{creation_id}"
+        status_params = {
+            "fields": "status_code",
+            "access_token": access_token,
+        }
+        status_resp = requests.get(status_url, params=status_params)
+        raise_for_status_with_body(status_resp)
+        status_code = status_resp.json().get("status_code")
+        if status_code == "FINISHED":
+            break
+        elif status_code == "ERROR":
+            raise RuntimeError(f"{label}処理エラー: {filename}")
+        print(f"{label}処理中... ({attempt + 1}/12)")
+        time.sleep(10)
+    else:
+        raise TimeoutError(f"{label}処理タイムアウト: {filename}")
+
+    publish_container(creation_id, user_id, access_token)
+
+
+def post_story(media_type, filename, user_id, access_token, repo):
+    """ストーリーを投稿する。一時的な公開失敗時はコンテナを作り直して再試行する。"""
+    label = "動画" if media_type == "VIDEO" else "画像"
+    for attempt in range(1, POST_MAX_ATTEMPTS + 1):
+        try:
+            create_and_publish(media_type, filename, user_id, access_token, repo)
+            print(f"投稿完了（{label}）: {filename}")
+            return
+        except RecreateContainer:
+            if attempt == POST_MAX_ATTEMPTS:
+                raise
+            print(f"[WARN] 公開に失敗したため、{POST_RETRY_WAIT}秒後にコンテナを作り直して再試行します "
+                  f"({attempt}/{POST_MAX_ATTEMPTS})", file=sys.stderr)
+            time.sleep(POST_RETRY_WAIT)
 
 
 def post_image_story(image_filename, user_id, access_token, repo):
-    image_url = f"https://raw.githubusercontent.com/{repo}/main/{image_filename}"
-    create_url = f"https://graph.instagram.com/v21.0/{user_id}/media"
-    create_params = {
-        "image_url": image_url,
-        "media_type": "STORIES",
-        "access_token": access_token,
-    }
-    print(f"[DEBUG] メディアコンテナ作成中: {image_url}")
-    response = requests.post(create_url, params=create_params)
-    raise_for_status_with_body(response)
-    creation_id = response.json()["id"]
-    print(f"[DEBUG] コンテナ作成完了: creation_id={creation_id}")
-
-    # 画像の処理完了を待機
-    for attempt in range(12):
-        status_url = f"https://graph.instagram.com/v21.0/{creation_id}"
-        status_params = {
-            "fields": "status_code",
-            "access_token": access_token,
-        }
-        status_resp = requests.get(status_url, params=status_params)
-        raise_for_status_with_body(status_resp)
-        status_code = status_resp.json().get("status_code")
-        if status_code == "FINISHED":
-            break
-        elif status_code == "ERROR":
-            raise RuntimeError(f"画像処理エラー: {image_filename}")
-        print(f"画像処理中... ({attempt + 1}/12)")
-        time.sleep(10)
-    else:
-        raise TimeoutError(f"画像処理タイムアウト: {image_filename}")
-
-    publish_container(creation_id, user_id, access_token)
-    print(f"投稿完了（画像）: {image_filename}")
+    post_story("IMAGE", image_filename, user_id, access_token, repo)
 
 
 def post_video_story(video_filename, user_id, access_token, repo):
-    video_url = f"https://raw.githubusercontent.com/{repo}/main/{video_filename}"
-    create_url = f"https://graph.instagram.com/v21.0/{user_id}/media"
-    create_params = {
-        "video_url": video_url,
-        "media_type": "STORIES",
-        "access_token": access_token,
-    }
-    print(f"[DEBUG] 動画コンテナ作成中: {video_url}")
-    response = requests.post(create_url, params=create_params)
-    raise_for_status_with_body(response)
-    creation_id = response.json()["id"]
-    print(f"[DEBUG] コンテナ作成完了: creation_id={creation_id}")
-
-    # 動画の処理完了を待機
-    for attempt in range(12):
-        status_url = f"https://graph.instagram.com/v21.0/{creation_id}"
-        status_params = {
-            "fields": "status_code",
-            "access_token": access_token,
-        }
-        status_resp = requests.get(status_url, params=status_params)
-        raise_for_status_with_body(status_resp)
-        status_code = status_resp.json().get("status_code")
-        if status_code == "FINISHED":
-            break
-        elif status_code == "ERROR":
-            raise RuntimeError(f"動画処理エラー: {video_filename}")
-        print(f"動画処理中... ({attempt + 1}/12)")
-        time.sleep(10)
-    else:
-        raise TimeoutError(f"動画処理タイムアウト: {video_filename}")
-
-    publish_container(creation_id, user_id, access_token)
-    print(f"投稿完了（動画）: {video_filename}")
+    post_story("VIDEO", video_filename, user_id, access_token, repo)
 
 
 def get_today_posted_media_types(user_id, access_token):
